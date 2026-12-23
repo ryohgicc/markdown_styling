@@ -94,6 +94,7 @@ function bindElements() {
   elements.posterBadge = document.getElementById("poster-badge");
   elements.statusText = document.getElementById("status-text");
   elements.exportButton = document.getElementById("export-button");
+  elements.copyImageButton = document.getElementById("copy-image-button");
   elements.resetButton = document.getElementById("reset-button");
   elements.templateSwitcher = document.getElementById("template-switcher");
   elements.presetSwitcher = document.getElementById("preset-switcher");
@@ -161,6 +162,13 @@ function bindEvents() {
     exportPreview().catch((error) => {
       console.error(error);
       updateStatus(error.message || "导出失败，请稍后重试。", true);
+    });
+  });
+
+  elements.copyImageButton.addEventListener("click", () => {
+    exportPreview(true).catch((error) => {
+      console.error(error);
+      updateStatus(error.message || "复制失败，请检查剪贴板权限后重试。", true);
     });
   });
 
@@ -247,47 +255,72 @@ function syncActiveChip(container, key, activeId) {
   });
 }
 
-async function exportPreview() {
+async function exportPreview(copy = false) {
   if (!window.htmlToImage) {
     updateStatus("导出库加载失败，请检查网络后刷新。", true);
     return;
   }
+  if (copy && (!window.isSecureContext || !navigator.clipboard?.write || !window.ClipboardItem)) {
+    updateStatus("当前环境不支持复制图片，请使用 HTTPS 或 localhost，或导出图片后手动复制。", true);
+    return;
+  }
 
-  setExporting(true);
-  updateStatus("正在准备海报长图...");
+  setExporting(true, copy);
+  updateStatus(copy ? "正在准备复制图片..." : "正在准备海报长图...");
 
   try {
-    const exportNode = createExportPoster();
-    const activePreset = canvasPresets.find((item) => item.id === state.presetId) || canvasPresets[0];
-    await waitForRender();
-    await waitForAssets(exportNode);
-    const metrics = getExportMetrics(exportNode);
-    logExportMetrics(exportNode, metrics);
-    assertExportNode(exportNode, metrics);
-
-    const width = activePreset.exportWidth;
-    const { height } = metrics;
-
-    const pixelRatio = 2;
-    const dataUrl = await window.htmlToImage.toPng(exportNode, {
-      cacheBust: true,
-      pixelRatio,
-      width,
-      height,
-      backgroundColor: getComputedStyle(exportNode).backgroundColor,
-      style: {
-        width: `${width}px`,
-      },
-    });
-
-    const activeTemplate = templates.find((item) => item.id === state.templateId);
-    const filename = buildFileName(activeTemplate?.id || "poster");
-    downloadDataUrl(dataUrl, filename);
-    updateStatus(`长图导出成功：${filename}`);
+    const imagePromise = renderExportImage();
+    if (copy) {
+      const blobPromise = imagePromise.then(async (dataUrl) => {
+        const response = await fetch(dataUrl);
+        return response.blob();
+      });
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+      } catch (error) {
+        await blobPromise.catch(() => {});
+        if (error.name === "NotAllowedError") {
+          throw new Error("复制失败，请允许浏览器访问剪贴板后重试。");
+        }
+        throw error;
+      }
+      updateStatus("图片已复制到剪贴板。");
+    } else {
+      const dataUrl = await imagePromise;
+      const activeTemplate = templates.find((item) => item.id === state.templateId);
+      const filename = buildFileName(activeTemplate?.id || "poster");
+      downloadDataUrl(dataUrl, filename);
+      updateStatus(`长图导出成功：${filename}`);
+    }
   } finally {
     destroyExportPoster();
     setExporting(false);
   }
+}
+
+async function renderExportImage() {
+  const exportNode = createExportPoster();
+  const activePreset = canvasPresets.find((item) => item.id === state.presetId) || canvasPresets[0];
+  await waitForRender();
+  await waitForAssets(exportNode);
+  const metrics = getExportMetrics(exportNode);
+  logExportMetrics(exportNode, metrics);
+  assertExportNode(exportNode, metrics);
+
+  const width = activePreset.exportWidth;
+  const { height } = metrics;
+
+  const pixelRatio = 2;
+  return window.htmlToImage.toPng(exportNode, {
+    cacheBust: true,
+    pixelRatio,
+    width,
+    height,
+    backgroundColor: getComputedStyle(exportNode).backgroundColor,
+    style: {
+      width: `${width}px`,
+    },
+  });
 }
 
 function createExportPoster() {
@@ -514,9 +547,11 @@ function downloadDataUrl(dataUrl, filename) {
   link.click();
 }
 
-function setExporting(isExporting) {
+function setExporting(isExporting, copy = false) {
   elements.exportButton.disabled = isExporting;
-  elements.exportButton.textContent = isExporting ? "正在导出..." : "导出当前图片";
+  elements.copyImageButton.disabled = isExporting;
+  elements.exportButton.textContent = isExporting && !copy ? "正在导出..." : "导出当前图片";
+  elements.copyImageButton.textContent = isExporting && copy ? "正在复制..." : "复制图片";
 }
 
 function updateStatus(message, isError = false) {
